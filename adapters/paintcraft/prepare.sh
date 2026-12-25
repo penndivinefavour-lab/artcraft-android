@@ -170,8 +170,8 @@ if "pub fn live_commit_batch" not in s:
             "{{\\"document_id\\":\\"{}\\",\\"publication_epoch\\":{},\\"width\\":{},\\"height\\":{},\\"layer_id\\":{},\\"layers\\":[{}],\\"status\\":\\"{}\\"}}",
             doc_id,
             pub_epoch,
-            doc.canvas.width,
-            doc.canvas.height,
+            doc.canvas.0,
+            doc.canvas.1,
             match layer_id {
                 Some(id) => format!("\\"{id}\\""),
                 None => "null".into(),
