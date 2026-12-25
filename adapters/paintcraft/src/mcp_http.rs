@@ -246,36 +246,96 @@ use paintcraft_cli::commands::mcp::PaintingServer;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 
 pub struct PaintCraftMcpServer {
-    rt: tokio::runtime::Runtime,
-    client_in: tokio::io::DuplexStream,
-    lines: tokio::io::Lines<TokioBufReader<tokio::io::DuplexStream>>,
+    tx: tokio::sync::mpsc::UnboundedSender<(String, Option<std::sync::mpsc::Sender<Option<String>>>)>,
 }
 
 impl PaintCraftMcpServer {
     pub fn new() -> Option<Self> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<std::sync::mpsc::Sender<Option<String>>>)>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+        std::thread::Builder::new()
+            .name("paintcraft-mcp-rt".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
+                let _ = ready_tx.send(true);
+                rt.block_on(async move {
+                    let (mut client_in, server_in) = tokio::io::duplex(262144);
+                    let (server_out, client_out) = tokio::io::duplex(262144);
+                    let mut lines = TokioBufReader::new(client_out).lines();
+                    let server = PaintingServer::new();
+                    let server_task = tokio::spawn(async move {
+                        if let Err(e) = server.serve((server_in, server_out)).await {
+                            log::warn!("PaintCraft MCP serve exited: {e}");
+                        }
+                    });
+                    while let Some((line, reply_tx)) = rx.recv().await {
+                        let input = if line.ends_with('\n') { line } else { format!("{line}\n") };
+                        if let Err(e) = client_in.write_all(input.as_bytes()).await {
+                            log::warn!("PaintCraft MCP write failed: {e}");
+                            if let Some(r) = reply_tx {
+                                let _ = r.send(None);
+                            }
+                            break;
+                        }
+                        if let Err(e) = client_in.flush().await {
+                            log::warn!("PaintCraft MCP flush failed: {e}");
+                            if let Some(r) = reply_tx {
+                                let _ = r.send(None);
+                            }
+                            break;
+                        }
+                        if let Some(r) = reply_tx {
+                            let resp = tokio::time::timeout(
+                                std::time::Duration::from_secs(60),
+                                lines.next_line(),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|res| res.ok())
+                            .flatten();
+                            let _ = r.send(resp);
+                        }
+                    }
+                    drop(client_in);
+                    let _ = server_task.await;
+                });
+            })
             .ok()?;
-        let (client_in, server_in) = tokio::io::duplex(65536);
-        let (server_out, client_out) = tokio::io::duplex(65536);
-        let lines = TokioBufReader::new(client_out).lines();
-        let server = PaintingServer::new();
-        rt.spawn(async move {
-            let _ = server.serve((server_in, server_out)).await;
-        });
-        Some(Self { rt, client_in, lines })
+        if !ready_rx.recv().unwrap_or(false) {
+            return None;
+        }
+        Some(Self { tx })
     }
 }
 
 impl McpServer for PaintCraftMcpServer {
     fn handle_line(&mut self, line: &str) -> Option<String> {
-        let input = format!("{line}\n");
-        self.rt.block_on(async {
-            self.client_in.write_all(input.as_bytes()).await.ok()?;
-            self.client_in.flush().await.ok()?;
-            self.lines.next_line().await.ok()?
-        })
+        let compact = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                }).to_string());
+            }
+        };
+        let is_request = compact.get("id").is_some();
+        let single_line = serde_json::to_string(&compact).ok()?;
+        if is_request {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            self.tx.send((single_line, Some(reply_tx))).ok()?;
+            reply_rx.recv_timeout(std::time::Duration::from_secs(65)).ok().flatten()
+        } else {
+            self.tx.send((single_line, None)).ok()?;
+            None
+        }
     }
 }
 
