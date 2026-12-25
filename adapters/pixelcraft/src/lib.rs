@@ -10,6 +10,7 @@ mod system_fonts;
 mod mobile_text_bar;
 mod touch_gestures;
 mod mcp_http;
+mod live_control;
 mod saf;
 
 const SAF_BRIDGE_MARKER: &str = "ARTCRAFT_PIXELCRAFT_SAF_BRIDGE_V1";
@@ -230,6 +231,7 @@ struct PixelCraftAndroidApp {
     bridge: saf::Bridge,
     saf_state: Arc<SafState>,
     _mcp: Option<mcp_http::Endpoint>,
+    live: Option<live_control::LiveControl>,
     intent_warmup: i32,
 }
 
@@ -257,6 +259,9 @@ impl eframe::App for PixelCraftAndroidApp {
                     }
                 }
             }
+        }
+        if let Some(live) = &self.live {
+            live.poll(&mut self.inner, ctx);
         }
         self.inner.logic(ctx, frame);
     }
@@ -365,6 +370,7 @@ fn android_main(android_app: AndroidApp) {
                 bridge: app_bridge,
                 saf_state: app_saf_state,
                 _mcp,
+                live: live_control::LiveControl::start(7990, cc.egui_ctx.clone()),
                 intent_warmup: 2,
             }))
         }),
