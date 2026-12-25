@@ -270,8 +270,15 @@ impl PaintCraftMcpServer {
                     let mut lines = TokioBufReader::new(client_out).lines();
                     let server = PaintingServer::new();
                     let server_task = tokio::spawn(async move {
-                        if let Err(e) = server.serve((server_in, server_out)).await {
-                            log::warn!("PaintCraft MCP serve exited: {e}");
+                        match server.serve((server_in, server_out)).await {
+                            Ok(running) => {
+                                log::info!("PaintCraft MCP RunningService active; waiting...");
+                                let reason = running.waiting().await;
+                                log::warn!("PaintCraft MCP RunningService ended: {reason:?}");
+                            }
+                            Err(e) => {
+                                log::warn!("PaintCraft MCP serve exited: {e}");
+                            }
                         }
                     });
                     while let Some((line, reply_tx)) = rx.recv().await {
