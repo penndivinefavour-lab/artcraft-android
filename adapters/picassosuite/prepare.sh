@@ -826,6 +826,147 @@ PY
 
 # ffmpeg-sys-next's build script selects the target ABI's pkg-config directory itself; a
 # single global PKG_CONFIG_PATH / -L would point x86_64 at the arm64 static libraries.
+
+# Inject live AI control helpers into crates/picasso-ui/src/app.rs
+python3 - "$SRC_ABS/crates/picasso-ui/src/app.rs" <<'PSLIVE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+if "pub fn live_status_json" not in s:
+    helper = """
+impl StudioApp {
+    pub fn live_status_json(&self) -> String {
+        let proj = self.session.project();
+        let tracks: Vec<String> = proj
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let clips: Vec<String> = t
+                    .clips
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{{\\"id\\":{:?},\\"name\\":\\"{}\\",\\"start\\":{},\\"duration\\":{},\\"enabled\\":{}}}",
+                            c.id.0,
+                            c.name.replace('"', "'"),
+                            c.start,
+                            c.duration,
+                            c.enabled
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{{\\"index\\":{},\\"id\\":{:?},\\"name\\":\\"{}\\",\\"kind\\":\\"{:?}\\",\\"muted\\":{},\\"locked\\":{},\\"clips\\":[{}]}}",
+                    i,
+                    t.id.0,
+                    t.name.replace('"', "'"),
+                    t.kind,
+                    t.muted,
+                    t.locked,
+                    clips.join(",")
+                )
+            })
+            .collect();
+        let media: Vec<String> = proj
+            .media
+            .iter()
+            .map(|m| {
+                format!(
+                    "{{\\"id\\":{:?},\\"name\\":\\"{}\\"}}",
+                    m.id.0,
+                    m.name.replace('"', "'")
+                )
+            })
+            .collect();
+        format!(
+            "{{\\"ok\\":true,\\"name\\":\\"{}\\",\\"width\\":{},\\"height\\":{},\\"fps\\":{:?},\\"page\\":\\"{:?}\\",\\"playhead\\":{},\\"playing\\":{},\\"revision\\":{},\\"dirty\\":{},\\"tracks\\":[{}],\\"media\\":[{}]}}",
+            proj.name.replace('"', "'"),
+            proj.width,
+            proj.height,
+            proj.fps,
+            self.page,
+            self.playhead,
+            self.playing,
+            self.session.revision(),
+            self.session.is_dirty(),
+            tracks.join(","),
+            media.join(",")
+        )
+    }
+
+    pub fn live_transport(&mut self, action: &str, frame: Option<u64>) -> String {
+        match action {
+            "play" => {
+                self.playing = true;
+            }
+            "stop" | "pause" => {
+                self.playing = false;
+            }
+            "toggle" => {
+                self.playing = !self.playing;
+            }
+            "seek" => {
+                if let Some(f) = frame {
+                    self.playhead = f;
+                }
+            }
+            _ => {}
+        }
+        self.ctx.request_repaint();
+        format!(
+            "{{\\"ok\\":true,\\"playing\\":{},\\"playhead\\":{}}}",
+            self.playing, self.playhead
+        )
+    }
+
+    pub fn live_dispatch_command(&mut self, cmd: picasso_core::Command) -> String {
+        match self.session.dispatch(cmd) {
+            Ok(outcome) => {
+                self.ctx.request_repaint();
+                format!(
+                    "{{\\"ok\\":true,\\"outcome\\":\\"{:?}\\",\\"revision\\":{}}}",
+                    outcome,
+                    self.session.revision()
+                )
+            }
+            Err(e) => format!("{{\\"ok\\":false,\\"error\\":\\"{}\\"}}", e.to_string().replace('"', "'")),
+        }
+    }
+
+    pub fn live_dispatch_batch(&mut self, cmds: Vec<picasso_core::Command>) -> String {
+        match self.session.dispatch_all(cmds) {
+            Ok(outcomes) => {
+                self.ctx.request_repaint();
+                format!(
+                    "{{\\"ok\\":true,\\"count\\":{},\\"revision\\":{}}}",
+                    outcomes.len(),
+                    self.session.revision()
+                )
+            }
+            Err(e) => format!("{{\\"ok\\":false,\\"error\\":\\"{}\\"}}", e.to_string().replace('"', "'")),
+        }
+    }
+
+    pub fn live_undo(&mut self) -> String {
+        let ok = self.session.undo();
+        self.ctx.request_repaint();
+        format!("{{\\"ok\\":{},\\"revision\\":{}}}", ok, self.session.revision())
+    }
+
+    pub fn live_redo(&mut self) -> String {
+        let ok = self.session.redo();
+        self.ctx.request_repaint();
+        format!("{{\\"ok\\":{},\\"revision\\":{}}}", ok, self.session.revision())
+    }
+}
+"""
+    s = s + "\n" + helper
+    p.write_text(s)
+    print("Injected live_* methods into StudioApp")
+PSLIVE
+
 mkdir -p "$SRC_ABS/.cargo"
 cat > "$SRC_ABS/.cargo/config.toml" <<'EOF'
 # ffmpeg-sys-next's build script picks the target ABI's pkg-config prefix itself.
