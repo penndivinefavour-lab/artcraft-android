@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 paintcraft = { path = "../../apps/paintcraft" }
+paintcraft-commands = { path = "../../crates/editing/paintcraft-commands" }
 paintcraft-formats = { path = "../../crates/services/paintcraft-formats" }
 paintcraft-platform = { path = "../../crates/services/paintcraft-platform" }
 paintcraft-ui = { path = "../../crates/presentation/paintcraft-ui" }
