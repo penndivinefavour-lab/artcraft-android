@@ -15,6 +15,7 @@ mod mobile_text_bar;
 mod touch_gestures;
 mod saf;
 mod mcp_http;
+mod live_control;
 
 const SAF_BRIDGE_MARKER: &str = "ARTCRAFT_PAINTCRAFT_SAF_BRIDGE_V1";
 const ANDROID_SHELL_MARKER: &str = "ARTCRAFT_PAINTCRAFT_ANDROID_SHELL_V1";
@@ -295,6 +296,7 @@ struct PaintCraftAndroidApp {
     intent_warmup: i64,
     synced_lang: bool,
     _mcp: Option<mcp_http::Endpoint>,
+    live: Option<live_control::LiveControl>,
 }
 
 impl Drop for PaintCraftAndroidApp {
@@ -310,6 +312,9 @@ impl eframe::App for PaintCraftAndroidApp {
         }
         watch_incoming(&self.bridge, ctx);
         drain_incoming(&self.bridge, &self.state, &mut self.intent_warmup);
+        if let Some(live) = &self.live {
+            live.poll(&mut self.inner, ctx);
+        }
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -483,6 +488,7 @@ fn android_main(android_app: AndroidApp) {
                 synced_lang: false,
                 bridge: app_bridge.clone_ref(),
                 _mcp,
+                live: live_control::LiveControl::start(7989, cc.egui_ctx.clone()),
             }))
         }),
     );
