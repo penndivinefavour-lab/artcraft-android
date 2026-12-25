@@ -72,7 +72,7 @@ impl LiveControl {
                     let _ = reply.send(res);
                 }
                 Cmd::Batch { json, reply } => {
-                    let res = match serde_json::from_str::<Batch>(&json) {
+                    let res = match Batch::from_json(json.as_bytes()) {
                         Ok(batch) => {
                             changed = true;
                             app.live_commit_batch(batch)
