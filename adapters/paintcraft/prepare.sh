@@ -128,6 +128,73 @@ if p.exists():
         p.write_text(s.replace(old, new, 1))
 PY
 
+
+# Inject live AI control helpers into apps/paintcraft/src/lib.rs so Android live_control (:7989)
+# can open files and commit batches directly onto the visible split-screen canvas.
+python3 - "$SRC_ABS/apps/paintcraft/src/lib.rs" <<'LIVEPY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text()
+if "pub fn live_commit_batch" not in s:
+    anchor = "    /// Last CPU-backed display (straight RGBA8). Empty for native GPU display.\n    pub fn rendered(&self) -> &[u8] {\n        &self.rendered\n    }\n}"
+    if anchor not in s:
+        raise SystemExit("ERROR: could not find rendered() anchor in apps/paintcraft/src/lib.rs")
+    addition = """    /// Last CPU-backed display (straight RGBA8). Empty for native GPU display.
+    pub fn rendered(&self) -> &[u8] {
+        &self.rendered
+    }
+
+    /// Live AI Control (Android): open a `.pcnd`, PNG, BMP or JPEG directly in the visible window.
+    pub fn live_open_path(&mut self, path: &std::path::Path) -> std::result::Result<(), String> {
+        self.open_path(path).map_err(|e| e.to_string())?;
+        self.context.request_repaint();
+        Ok(())
+    }
+
+    /// Live AI Control (Android): return current document state JSON for atomic batches.
+    pub fn live_state_json(&self) -> String {
+        let doc = self.editor.document();
+        let layer_rows = self.editor.layers();
+        let layer_id = self
+            .editor
+            .target()
+            .or_else(|| doc.roots.last().copied())
+            .map(|id| id.to_string());
+        let layers: Vec<String> = layer_rows
+            .iter()
+            .map(|l| format!("\\"{}\\"", l.id))
+            .collect();
+        let (doc_id, pub_epoch) = self.editor.render_key();
+        format!(
+            "{{\\"document_id\\":\\"{}\\",\\"publication_epoch\\":{},\\"width\\":{},\\"height\\":{},\\"layer_id\\":{},\\"layers\\":[{}],\\"status\\":\\"{}\\"}}",
+            doc_id,
+            pub_epoch,
+            doc.canvas.width,
+            doc.canvas.height,
+            match layer_id {
+                Some(id) => format!("\\"{id}\\""),
+                None => "null".into(),
+            },
+            layers.join(","),
+            self.editor.status().replace('"', "'").replace('\\n', " "),
+        )
+    }
+
+    /// Live AI Control (Android): commit a batch directly onto the visible canvas.
+    pub fn live_commit_batch(&mut self, batch: paintcraft_commands::Batch) -> String {
+        let receipt = self.editor.commit_batch(batch, "AI Paint", None);
+        self.context.request_repaint();
+        format!(
+            "{{\\"ok\\":true,\\"queued\\":{},\\"status\\":\\"{}\\"}}",
+            receipt.is_none(),
+            self.editor.status().replace('"', "'").replace('\\n', " "),
+        )
+    }
+}"""
+    p.write_text(s.replace(anchor, addition, 1))
+LIVEPY
+
 mkdir -p "$DEST"
 cp -a "$ADAPTER/." "$DEST/"
 rm -f "$DEST/prepare.sh" "$DEST/README.md"
