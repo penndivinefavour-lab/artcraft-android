@@ -495,6 +495,380 @@ if "mod live_control;" not in s:
 DCLIVE
 fi
 
+# AntiGem MCP server bridge for RSCode (127.0.0.1:7995 + mcp.json)
+if [[ "$APP" == "rscode" && -f "$ANDROID_DIR/src/lib.rs" ]]; then
+    echo "  -> injecting RSCode MCP HTTP server (127.0.0.1:7995)..."
+    python3 - "$ANDROID_DIR/Cargo.toml" "$ANDROID_DIR/src/lib.rs" "$ANDROID_DIR/src/mcp_http.rs" <<'RSMCP'
+from pathlib import Path
+import sys
+
+cargo_p = Path(sys.argv[1])
+lib_p = Path(sys.argv[2])
+mcp_p = Path(sys.argv[3])
+
+cargo_s = cargo_p.read_text()
+if "serde_json" not in cargo_s:
+    cargo_s = cargo_s.replace(
+        'log = "0.4"',
+        'log = "0.4"\nserde_json = "1"',
+        1,
+    )
+    cargo_p.write_text(cargo_s)
+
+mcp_rs = r"""//! AntiGem MCP Streamable HTTP server for RSCode Android (127.0.0.1:7995).
+//! Exposes workspace file, search, edit, config, and shell tools directly inside
+//! the running RSCode Android process and writes connection details to
+//! /sdcard/Android/media/com.artcraft.rscode/files/mcp.json.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_PORT: u16 = 7995;
+const MEDIA_DIR: &str = "/sdcard/Android/media/com.artcraft.rscode/files";
+
+pub fn start() {
+    std::thread::Builder::new()
+        .name("rscode-mcp-http".into())
+        .spawn(|| {
+            let listener = match TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
+                Ok(l) => l,
+                Err(_) => match TcpListener::bind(("127.0.0.1", 0)) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log::warn!("rscode-mcp: failed to bind: {e}");
+                        return;
+                    }
+                },
+            };
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
+            let token = format!(
+                "{:016x}{:08x}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0),
+                std::process::id()
+            );
+            let dir = Path::new(MEDIA_DIR);
+            if std::fs::create_dir_all(dir).is_ok() {
+                let info = json!({
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "port": port,
+                    "token": token,
+                    "app": "RSCode",
+                    "version": "0.1.0"
+                });
+                let _ = std::fs::write(dir.join("mcp.json"), serde_json::to_string_pretty(&info).unwrap_or_default());
+            }
+            log::info!("rscode-mcp: listening on http://127.0.0.1:{port}/mcp");
+            for stream in listener.incoming().flatten() {
+                let tok = token.clone();
+                std::thread::spawn(move || handle_conn(stream, &tok));
+            }
+        })
+        .ok();
+}
+
+fn handle_conn(mut stream: TcpStream, token: &str) {
+    let mut reader = match stream.try_clone() {
+        Ok(c) => BufReader::new(c),
+        Err(_) => return,
+    };
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let path = parts[1];
+    let mut content_len: usize = 0;
+    let mut auth = String::new();
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vv = v.trim();
+            if kl == "content-length" {
+                content_len = vv.parse().unwrap_or(0).min(8 * 1024 * 1024);
+            } else if kl == "authorization" {
+                auth = vv.to_string();
+            }
+        }
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    if method == "GET" && path == "/health" {
+        write_http(&mut stream, "200 OK", &json!({"ok": true, "app": "rscode"}).to_string());
+        return;
+    }
+    let expected = format!("Bearer {token}");
+    if !auth.is_empty() && auth != expected {
+        write_http(&mut stream, "401 Unauthorized", &json!({"error": "invalid token"}).to_string());
+        return;
+    }
+    if method != "POST" {
+        write_http(&mut stream, "200 OK", &json!({"ok": true, "app": "rscode", "mcp": "/mcp"}).to_string());
+        return;
+    }
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_http(&mut stream, "400 Bad Request", &json!({"error": format!("bad json: {e}")}).to_string());
+            return;
+        }
+    };
+    let Some(resp) = handle_rpc(&msg) else {
+        let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.flush();
+        return;
+    };
+    write_http(&mut stream, "200 OK", &resp.to_string());
+}
+
+fn write_http(stream: &mut TcpStream, status: &str, body: &str) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn tool_defs() -> Value {
+    json!([
+        {"name":"rscode_status","description":"RSCode app status, HOME/XDG paths, and runtime info.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"rscode_list_dir","description":"List files and directories inside a path (default /sdcard).","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},
+        {"name":"rscode_read_file","description":"Read a text file with optional 1-based line range.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}},
+        {"name":"rscode_write_file","description":"Create or overwrite a file (creates parent directories).","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
+        {"name":"rscode_edit_file","description":"Replace an exact target string inside a file.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"target":{"type":"string"},"replacement":{"type":"string"}},"required":["path","target","replacement"]}},
+        {"name":"rscode_mkdir","description":"Create a directory recursively.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+        {"name":"rscode_delete_path","description":"Delete a file or directory recursively.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+        {"name":"rscode_search","description":"Search for a substring across text files in a folder.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"query":{"type":"string"},"max_results":{"type":"integer"}},"required":["path","query"]}},
+        {"name":"rscode_run_command","description":"Run a shell command inside RSCode's environment.","inputSchema":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}},
+        {"name":"rscode_config_info","description":"Read RSCode settings/profile directory layout under XDG_CONFIG_HOME.","inputSchema":{"type":"object","properties":{}}}
+    ])
+}
+
+fn handle_rpc(msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?.clone();
+    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    match method {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "rscode-android-mcp", "version": "0.1.0"}
+            }
+        })),
+        "ping" => Some(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+        "tools/list" => Some(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tool_defs()}})),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match call_tool(name, &args) {
+                Ok(val) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default()}],
+                        "isError": false
+                    }
+                })),
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": format!("Error: {err}")}],
+                        "isError": true
+                    }
+                })),
+            }
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("Method not found: {method}")}
+        })),
+    }
+}
+
+fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "rscode_status" => Ok(json!({
+            "app": "RSCode",
+            "version": "0.1.0",
+            "home": std::env::var("HOME").ok(),
+            "xdg_config_home": std::env::var("XDG_CONFIG_HOME").ok(),
+            "xdg_data_home": std::env::var("XDG_DATA_HOME").ok(),
+            "tmpdir": std::env::var("TMPDIR").ok(),
+            "pid": std::process::id(),
+        })),
+        "rscode_list_dir" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("/sdcard");
+            let mut items = Vec::new();
+            for entry in std::fs::read_dir(p).map_err(|e| e.to_string())?.flatten() {
+                let meta = entry.metadata().ok();
+                items.push(json!({
+                    "name": entry.file_name().to_string_lossy(),
+                    "path": entry.path().to_string_lossy(),
+                    "is_dir": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                    "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                }));
+            }
+            items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            Ok(json!({"path": p, "entries": items}))
+        }
+        "rscode_read_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+            let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+            let start = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+            let end = args.get("end_line").and_then(|v| v.as_u64()).map(|e| e as usize);
+            let lines: Vec<&str> = text.lines().collect();
+            let hi = end.unwrap_or(lines.len()).min(lines.len());
+            let slice = if start <= lines.len() { lines[start - 1..hi].join("\n") } else { String::new() };
+            Ok(json!({"path": p, "total_lines": lines.len(), "content": slice}))
+        }
+        "rscode_write_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+            let content = args.get("content").and_then(|v| v.as_str()).ok_or("missing content")?;
+            let path = PathBuf::from(p);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, content).map_err(|e| e.to_string())?;
+            Ok(json!({"written": p, "bytes": content.len()}))
+        }
+        "rscode_edit_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or("missing target")?;
+            let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or("missing replacement")?;
+            let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+            if !text.contains(target) {
+                return Err("target string not found".into());
+            }
+            let updated = text.replace(target, repl);
+            std::fs::write(p, &updated).map_err(|e| e.to_string())?;
+            Ok(json!({"edited": p, "bytes": updated.len()}))
+        }
+        "rscode_mkdir" => {
+            let p = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            Ok(json!({"created": p}))
+        }
+        "rscode_delete_path" => {
+            let p = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+            let path = Path::new(p);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+            Ok(json!({"deleted": p}))
+        }
+        "rscode_search" => {
+            let root = args.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+            let q = args.get("query").and_then(|v| v.as_str()).ok_or("missing query")?;
+            let limit = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let mut hits = Vec::new();
+            search_rec(Path::new(root), q, limit, &mut hits);
+            Ok(json!({"query": q, "hits": hits}))
+        }
+        "rscode_run_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).ok_or("missing command")?;
+            let mut c = Command::new("/system/bin/sh");
+            c.arg("-c").arg(cmd);
+            if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
+                c.current_dir(cwd);
+            }
+            let out = c.output().map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": out.status.code(),
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+            }))
+        }
+        "rscode_config_info" => {
+            let cfg = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
+            let mut files = Vec::new();
+            if !cfg.is_empty() {
+                for entry in std::fs::read_dir(&cfg).into_iter().flatten().flatten() {
+                    files.push(entry.path().to_string_lossy().to_string());
+                }
+            }
+            Ok(json!({"xdg_config_home": cfg, "entries": files}))
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+fn search_rec(dir: &Path, query: &str, limit: usize, out: &mut Vec<Value>) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        if out.len() >= limit {
+            return;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == "node_modules" || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            search_rec(&path, query, limit, out);
+        } else if path.metadata().map(|m| m.len() < 1_000_000).unwrap_or(false) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for (idx, line) in text.lines().enumerate() {
+                    if line.contains(query) {
+                        out.push(json!({
+                            "path": path.to_string_lossy(),
+                            "line": idx + 1,
+                            "text": line.chars().take(200).collect::<String>(),
+                        }));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"""
+mcp_p.write_text(mcp_rs)
+
+s = lib_p.read_text()
+if "mod mcp_http;" not in s:
+    s = s.rstrip() + "\n\nmod mcp_http;\n"
+marker = "let result = rscode_app::rscode_main();"
+if "mcp_http::start();" not in s:
+    if marker in s:
+        s = s.replace(marker, "mcp_http::start();\n    " + marker, 1)
+    else:
+        raise SystemExit("ERROR: could not find rscode_app::rscode_main() in rscode-android/src/lib.rs")
+lib_p.write_text(s)
+print("     RSCode MCP HTTP bridge injected (127.0.0.1:7995)")
+RSMCP
+fi
+
+
 [[ -f "$ANDROID_DIR/Cargo.toml" && -f "$ANDROID_DIR/src/lib.rs" ]] || fail "Android wrapper is incomplete at $ANDROID_DIR. See the build log and adapters/README.md."
 bash "$ROOT/lib/ime.sh" "$SRC" "$APP" "$TITLE"
 bash "$ROOT/lib/fullscreen_toggle.sh" --wire-launcher "$ROOT/$SRC" "$APP" "$ANDROID_DIR"
