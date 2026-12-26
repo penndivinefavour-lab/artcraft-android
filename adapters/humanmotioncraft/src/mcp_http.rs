@@ -248,15 +248,14 @@ pub struct HumanMotionCraftMcpServer {
 unsafe impl Send for HumanMotionCraftMcpServer {}
 
 impl HumanMotionCraftMcpServer {
-    pub fn new() -> Option<Self> {
-        let assets = std::path::PathBuf::from("/sdcard/Android/media/com.artcraft.humanmotioncraft/files/assets");
-        let lib = std::env::temp_dir().join("ac-lib");
+    pub fn new_live(assets: std::path::PathBuf, lib: std::path::PathBuf, control_port: u16) -> Option<Self> {
         let session = ac_cli::session(&assets, &lib).unwrap_or_else(|_| {
             let skel = ac_core::Skeleton::from_json(include_str!("../../../assets/rig/default_rig.json")).expect("default rig parses");
             ac_core::Session::new(ac_core::Document::new(skel))
         });
+        let backend = ac_cli::mcp::Live::new(control_port);
         Some(Self {
-            server: ac_cli::mcp::Server::new(session, assets),
+            server: ac_cli::mcp::Server::live(backend, &session),
         })
     }
 }
@@ -282,9 +281,17 @@ fn write_connection(dir: &std::path::Path, port: u16, token: &str) {
 }
 
 /// Convenience launcher for starting an MCP Streamable HTTP service in the background.
-pub fn start_mcp_service(app_name: String, app_version: String, ready: Ready, token_dir: Option<std::path::PathBuf>) -> Option<Endpoint> {
+pub fn start_mcp_service(
+    app_name: String,
+    app_version: String,
+    ready: Ready,
+    token_dir: Option<std::path::PathBuf>,
+    assets_dir: std::path::PathBuf,
+    library_dir: std::path::PathBuf,
+    control_port: u16,
+) -> Option<Endpoint> {
     let make: MakeServer = Arc::new(move || {
-        HumanMotionCraftMcpServer::new()
+        HumanMotionCraftMcpServer::new_live(assets_dir.clone(), library_dir.clone(), control_port)
             .map(|s| Box::new(s) as Box<dyn McpServer>)
             .unwrap_or_else(|| Box::new(DefaultMcpServer::new(app_name.clone(), app_version.clone())))
     });
