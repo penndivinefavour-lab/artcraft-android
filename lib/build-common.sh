@@ -330,7 +330,7 @@ pub enum Cmd {
 }
 
 pub struct LiveControl {
-    rx: Receiver<Cmd>,
+    rx: Mutex<Receiver<Cmd>>,
 }
 
 impl LiveControl {
@@ -355,12 +355,13 @@ impl LiveControl {
                 }
             })
             .ok()?;
-        Some(Self { rx })
+        Some(Self { rx: Mutex::new(rx) })
     }
 
     pub fn poll(&self, app: &mut DesignApp, ctx: &egui::Context) {
         let mut changed = false;
-        while let Ok(Cmd::Rpc { method, params, reply }) = self.rx.try_recv() {
+        let Ok(rx) = self.rx.lock() else { return };
+        while let Ok(Cmd::Rpc { method, params, reply }) = rx.try_recv() {
             let (req, _) = ControlRequest::new(method.clone(), params);
             let body = match control::handle(app, ctx, &req) {
                 Outcome::Done(v) => {
@@ -478,7 +479,7 @@ live_p.write_text(live_rs)
 s = lib_p.read_text()
 if "mod live_control;" not in s:
     # 1. Declare module
-    s = "mod live_control;\n" + s
+    s = s.rstrip() + "\n\nmod live_control;\n"
     # 2. Poll inside logic() right after fn logic(...) {
     m_logic = re.search(r'(?m)(fn logic\(&mut self,\s*ctx:\s*&egui::Context[^\)]*\)\s*\{)', s)
     if not m_logic:
