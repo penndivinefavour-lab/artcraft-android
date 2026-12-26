@@ -320,8 +320,9 @@ fn android_main(android_app: AndroidApp) {
     let _ = std::fs::create_dir_all(&library_dir);
 
     let mut args = ac_app::Args::default();
-    args.assets = Some(assets_dir);
-    args.library = Some(library_dir);
+    args.assets = Some(assets_dir.clone());
+    args.library = Some(library_dir.clone());
+    args.control = Some(7811);
 
     let mut native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -357,6 +358,8 @@ fn android_main(android_app: AndroidApp) {
         });
     }
 
+    let mcp_assets_dir = assets_dir;
+    let mcp_library_dir = library_dir;
     let app_bridge = bridge.clone_ref();
     let result = eframe::run_native(
         ac_core::product::NAME,
@@ -371,6 +374,9 @@ fn android_main(android_app: AndroidApp) {
                 "0.3.0".to_string(),
                 Arc::new(|| ALIVE.load(Ordering::Relaxed)),
                 resolve_media_dir(app_bridge.android_app()),
+                mcp_assets_dir.clone(),
+                mcp_library_dir.clone(),
+                7811,
             );
             Ok(Box::new(HumanMotionCraftAndroidApp {
                 inner,
