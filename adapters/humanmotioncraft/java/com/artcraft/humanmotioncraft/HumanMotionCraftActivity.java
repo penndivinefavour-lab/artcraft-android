@@ -1099,10 +1099,10 @@ public final class HumanMotionCraftActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        extractAssetsIfNeeded();
         super.onCreate(savedInstanceState);
         getWindow().getDecorView().setFilterTouchesWhenObscured(true);
         setupAudioRouting();
-        extractAssetsIfNeeded();
         applyEdgeToEdge();
         applyImmersiveFullscreen();
         Window window = getWindow();
