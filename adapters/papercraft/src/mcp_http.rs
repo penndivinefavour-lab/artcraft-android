@@ -254,9 +254,33 @@ fn write_connection(dir: &std::path::Path, port: u16, token: &str) {
 }
 
 /// Convenience launcher for starting an MCP Streamable HTTP service in the background.
+
+pub struct PaperCraftMcpServer {
+    inner: papercraft::mcp::Server,
+}
+
+impl PaperCraftMcpServer {
+    pub fn new() -> Self {
+        Self {
+            inner: papercraft::mcp::Server::default(),
+        }
+    }
+}
+
+impl McpServer for PaperCraftMcpServer {
+    fn handle_line(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.inner.handle_line(trimmed).map(|v| v.to_string())
+    }
+}
+
 pub fn start_mcp_service(app_name: String, app_version: String, ready: Ready, token_dir: Option<std::path::PathBuf>) -> Option<Endpoint> {
     let make: MakeServer = Arc::new(move || {
-        Box::new(DefaultMcpServer::new(app_name.clone(), app_version.clone()))
+        let _ = (&app_name, &app_version);
+        Box::new(PaperCraftMcpServer::new())
     });
     let host: IpAddr = std::env::var("MCP_BIND_HOST")
         .ok()
