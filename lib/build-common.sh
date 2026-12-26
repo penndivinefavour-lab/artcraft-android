@@ -289,6 +289,211 @@ if [[ -d "$ANDROID_DIR/java" ]]; then
     cp "$ROOT/templates/android/ArtCraftIme.java" "$IME_DIR/ArtCraftIme.java"
 fi
 
+
+# AntiGem live AI control bridge for DesignCraft (127.0.0.1:7992)
+if [[ "$APP" == "designcraft" && -f "$ANDROID_DIR/src/lib.rs" ]]; then
+    echo "  -> injecting DesignCraft live AI control (127.0.0.1:7992)..."
+    python3 - "$ANDROID_DIR/Cargo.toml" "$ANDROID_DIR/src/lib.rs" "$ANDROID_DIR/src/live_control.rs" <<'DCLIVE'
+from pathlib import Path
+import re, sys
+
+cargo_p = Path(sys.argv[1])
+lib_p = Path(sys.argv[2])
+live_p = Path(sys.argv[3])
+
+cargo_s = cargo_p.read_text()
+# Detect the exact ui-egui crate alias used by launcher_generator.py
+ui_crate = "designcraft_ui_egui"
+for m in re.finditer(r'(?m)^([A-Za-z0-9_-]+)\s*=\s*\{[^}]*crates/ui-egui[^}]*\}', cargo_s):
+    ui_crate = m.group(1).replace("-", "_")
+    break
+print(f"     detected ui-egui crate: {ui_crate}")
+
+if "serde_json" not in cargo_s:
+    cargo_s = cargo_s.replace("[dependencies]\n", "[dependencies]\nserde_json = \"1\"\n", 1)
+    cargo_p.write_text(cargo_s)
+
+live_rs = """//! Live AI Control HTTP server for DesignCraft Android (127.0.0.1:7992).
+//! Routes directly into upstream `control::handle(&mut DesignApp, ctx, &ControlRequest)`.
+
+use __UI_CRATE__::control::{self, ControlRequest, Outcome};
+use __UI_CRATE__::DesignApp;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub enum Cmd {
+    Rpc { method: String, params: Value, reply: Sender<String> },
+}
+
+pub struct LiveControl {
+    rx: Receiver<Cmd>,
+}
+
+impl LiveControl {
+    pub fn start(port: u16, ctx: egui::Context) -> Option<Self> {
+        let listener = match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                log::warn!("DesignCraft live control failed to bind 127.0.0.1:{port}: {e}");
+                return None;
+            }
+        };
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let ctx_slot = Arc::new(Mutex::new(ctx));
+        log::info!("DesignCraft live AI control listening on 127.0.0.1:{port}");
+        std::thread::Builder::new()
+            .name("designcraft-live-http".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let tx = tx.clone();
+                    let ctx_slot = Arc::clone(&ctx_slot);
+                    std::thread::spawn(move || handle_client(stream, tx, ctx_slot));
+                }
+            })
+            .ok()?;
+        Some(Self { rx })
+    }
+
+    pub fn poll(&self, app: &mut DesignApp, ctx: &egui::Context) {
+        let mut changed = false;
+        while let Ok(Cmd::Rpc { method, params, reply }) = self.rx.try_recv() {
+            let (req, _) = ControlRequest::new(method.clone(), params);
+            let body = match control::handle(app, ctx, &req) {
+                Outcome::Done(v) => {
+                    changed = true;
+                    v.to_string()
+                }
+                Outcome::Screenshot { path, inline } => {
+                    changed = true;
+                    json!({"ok": true, "queued": "screenshot", "path": path, "inline": inline}).to_string()
+                }
+            };
+            let _ = reply.send(body);
+        }
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn handle_client(mut stream: TcpStream, tx: Sender<Cmd>, ctx_slot: Arc<Mutex<egui::Context>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let Ok(clone) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(clone);
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method_http = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
+
+    let mut content_len: usize = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line == "\\r\\n" || line == "\\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_len.min(16 * 1024 * 1024)];
+    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
+        write_json(&mut stream, 400, "{\\"ok\\":false,\\"error\\":\\"incomplete body\\"}");
+        return;
+    }
+    if method_http == "OPTIONS" {
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\\r\\nAccess-Control-Allow-Origin: *\\r\\nAccess-Control-Allow-Headers: Content-Type\\r\\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\\r\\nConnection: close\\r\\n\\r\\n");
+        return;
+    }
+
+    let body_str = String::from_utf8_lossy(&body).to_string();
+    let v: Value = serde_json::from_str(&body_str).unwrap_or_else(|_| json!({}));
+
+    let (rpc_method, rpc_params) = match (method_http, path.as_str()) {
+        ("GET", "/status") | ("GET", "/") => ("document.inspect".to_string(), json!({})),
+        ("GET", "/commands") => ("engine.commands".to_string(), json!({})),
+        ("POST", "/rpc") => {
+            let Some(m) = v.get("method").and_then(Value::as_str) else {
+                write_json(&mut stream, 400, "{\\"ok\\":false,\\"error\\":\\"missing method\\"}");
+                return;
+            };
+            (m.to_string(), v.get("params").cloned().unwrap_or_else(|| json!({})))
+        }
+        _ => {
+            write_json(&mut stream, 404, "{\\"ok\\":false,\\"error\\":\\"not found\\"}");
+            return;
+        }
+    };
+
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send(Cmd::Rpc { method: rpc_method, params: rpc_params, reply: reply_tx }).is_err() {
+        write_json(&mut stream, 503, "{\\"ok\\":false,\\"error\\":\\"ui closed\\"}");
+        return;
+    }
+    if let Ok(ctx) = ctx_slot.lock() {
+        ctx.request_repaint();
+    }
+    match reply_rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(json) => write_json(&mut stream, 200, &json),
+        Err(_) => write_json(&mut stream, 504, "{\\"ok\\":false,\\"error\\":\\"timeout waiting for UI frame (keep DesignCraft visible on screen)\\"}"),
+    }
+}
+
+fn write_json(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\\r\\nContent-Type: application/json\\r\\nAccess-Control-Allow-Origin: *\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+""".replace("__UI_CRATE__", ui_crate)
+live_p.write_text(live_rs)
+
+s = lib_p.read_text()
+if "mod live_control;" not in s:
+    # 1. Declare module
+    s = "mod live_control;\n" + s
+    # 2. Poll inside logic() right after fn logic(...) {
+    m_logic = re.search(r'(?m)(fn logic\(&mut self,\s*ctx:\s*&egui::Context[^\)]*\)\s*\{)', s)
+    if not m_logic:
+        raise SystemExit("ERROR: could not find fn logic() in designcraft-android/src/lib.rs")
+    poll_code = """
+        static LIVE: std::sync::OnceLock<Option<live_control::LiveControl>> = std::sync::OnceLock::new();
+        if let Some(live) = LIVE.get_or_init(|| live_control::LiveControl::start(7992, ctx.clone())).as_ref() {
+            live.poll(&mut self.inner, ctx);
+        }"""
+    s = s[:m_logic.end()] + poll_code + s[m_logic.end():]
+    lib_p.write_text(s)
+    print("     wired DesignCraft live_control (:7992) into fn logic()")
+DCLIVE
+fi
+
 [[ -f "$ANDROID_DIR/Cargo.toml" && -f "$ANDROID_DIR/src/lib.rs" ]] || fail "Android wrapper is incomplete at $ANDROID_DIR. See the build log and adapters/README.md."
 bash "$ROOT/lib/ime.sh" "$SRC" "$APP" "$TITLE"
 bash "$ROOT/lib/fullscreen_toggle.sh" --wire-launcher "$ROOT/$SRC" "$APP" "$ANDROID_DIR"
